@@ -4,9 +4,12 @@
 
 This project is a Vue 3 + Vite + Tailwind timesheet dashboard for:
 
-- importing a multi-sheet Excel workbook
+- managing an approved employee sheet-name list
+- importing and merging multi-sheet Excel workbooks
+- blocking typo sheet names and duplicate dates per employee
 - reviewing and editing PMO-approved overtime
-- persisting imported data and edits to IndexedDB
+- deleting saved rows from IndexedDB with multi-select actions
+- persisting imported data, edits, and approved names to IndexedDB
 - exporting the workbook back to `.xlsx`
 
 ## Commands
@@ -22,7 +25,7 @@ Dev server port: `5800`
 ## Important Files
 
 - `src/App.vue`
-  Contains the dashboard UI, workbook parsing, pay-period filtering, restore flow, approval editing, export flow, and client-side persistence logic.
+  Contains the dashboard UI, approved-name management, workbook parsing, merge-import validation, pay-period filtering, restore flow, approval editing, row deletion, export flow, and client-side persistence logic.
 - `src/lib/dashboard-db.js`
   Small IndexedDB wrapper built with `idb`.
 - `src/style.css`
@@ -41,7 +44,9 @@ The app keeps these main pieces of state:
 - `rawRows`
   Original worksheet rows preserved for export.
 - `workbookFile`
-  Original imported workbook saved as a `Blob` in IndexedDB so the Excel file can be restored after refresh.
+  Legacy `Blob` restore path for older saved states. New saves mainly persist `rawRows` and `allData`.
+- `managedEmployees`
+  Approved employee sheet names used to validate imports.
 - `mods`
   Approval overrides keyed by `sheet_rowIndex`.
 - `fileMeta`
@@ -54,11 +59,20 @@ The app keeps these main pieces of state:
   Temporary loading flag used during startup so the import prompt does not flash before restore finishes.
 - `persistenceError`
   UI-visible error message shown when IndexedDB save or restore fails.
+- `importReport`
+  UI-visible import validation and merge result message.
+- `rowDeleteReport`
+  UI-visible message for multi-row deletions from saved workbook data.
+- `selectedRowKeys`
+  Current multi-select state for the detailed row table.
 
 ## Workbook Assumptions
 
 - Each worksheet represents one employee.
+- A worksheet is only imported when its sheet name matches an entry in `managedEmployees`.
+- Near-match sheet names are blocked to reduce typo duplicates.
 - Data parsing starts at row index `2`.
+- Some workbooks include a pay-period label in column `0`, so the employee data still starts from the same date and hours columns used by `parseSheetRows()`.
 - Expected columns:
   - `0` first name
   - `1` last name
@@ -74,6 +88,12 @@ The app keeps these main pieces of state:
   - `11` OT 2.0 approved
   - `12-18` extra metadata
 
+Date handling:
+
+- Excel date serials are preferred over browser `Date` parsing so imported rows keep the intended local calendar day.
+- The detailed table view is sorted newest to oldest, but raw worksheet order is preserved in `rawRows` for export and row-index stability.
+- Duplicate detection is per employee and per calendar date.
+
 ## Persistence
 
 IndexedDB details:
@@ -83,8 +103,9 @@ IndexedDB details:
 - key: `current`
 
 The `Clear saved data` button removes the saved workbook and approval state from IndexedDB.
+The `Clear workbook data` button clears imported workbook rows and PMO edits, but keeps the approved employee sheet-name list.
 
-The app stores the original imported Excel file in IndexedDB as a `Blob` and re-parses it on restore. This is the primary persistence path and is intended to keep the imported workbook available after refresh or reopening the app.
+The app now primarily persists `rawRows`, `allData`, `mods`, approved names, and UI state. The older `workbookFile` `Blob` restore path is still supported for backward compatibility.
 
 Only plain serializable data should be written to IndexedDB. `persistState()` now clones state into plain objects before saving so Vue reactive wrappers are not passed directly into storage.
 
@@ -92,9 +113,9 @@ Restore order:
 
 1. App starts in `isHydrating` mode.
 2. Saved state is loaded from IndexedDB.
-3. If `workbookFile` exists, it is read back as an `ArrayBuffer`.
-4. The workbook is parsed again with `xlsx`.
-5. Saved `mods`, `currentSheet`, and `currentPeriod` are restored.
+3. If `rawRows` exists, the dashboard rebuilds parsed rows from saved state.
+4. Otherwise, if legacy `workbookFile` exists, it is read back and parsed again.
+5. Saved `managedEmployees`, `mods`, `currentSheet`, and `currentPeriod` are restored.
 6. The UI exits `isHydrating` and shows either the dashboard or the import screen.
 
 Backward compatibility:
@@ -106,17 +127,29 @@ Backward compatibility:
 
 If you need to change import mapping, update `parseSheetRows()` in `src/App.vue`.
 
+If you need to change sheet-name validation, update these functions in `src/App.vue`:
+
+- `normalizeManagedName()`
+- `findManagedNameConflict()`
+- `mergeWorkbookData()`
+
 If you need to change the Sat-Fri grouping, update `periodSat()` and `periodFri()` in `src/App.vue`.
+
+If you need to change date parsing behavior, update `normalizeDate()` in `src/App.vue`.
 
 If you need to persist more UI state, update both `persistState()` and `hydrateFromSavedState()` in `src/App.vue`.
 
 If you need to change exported approval columns, update `approvedHeaders` and `exportWorkbook()` in `src/App.vue`.
+
+If you need to change row deletion behavior, update `deleteSelectedRows()` in `src/App.vue`.
 
 If you need to troubleshoot reload issues, check these functions first:
 
 - `persistState()`
 - `hydrateFromSavedState()`
 - `applyWorkbookData()`
+- `mergeWorkbookData()`
+- `applyDashboardState()`
 - `cloneForStorage()`
 - `getErrorMessage()`
 
@@ -125,8 +158,11 @@ If you need to troubleshoot reload issues, check these functions first:
 - The dashboard is light mode only.
 - The app uses `Tahoma` across the overall UI.
 - The loaded dashboard now uses the full available page width.
+- Approved employee names are managed in-page before importing workbooks.
+- Team summary totals respect the selected pay period.
 - The import panel remains narrower for readability before a workbook is loaded.
 - Wide tables rely on horizontal scroll instead of squeezing columns.
+- The detailed row table supports multi-select deletion from saved workbook data.
 - During restore, a dedicated loading panel is shown instead of the import prompt.
 - If IndexedDB persistence fails, the page shows a visible local save error banner.
 
@@ -135,3 +171,4 @@ If you need to troubleshoot reload issues, check these functions first:
 - `xlsx` makes the client bundle fairly large, so Vite may warn during production build.
 - All persistence is browser-local only; there is no backend sync.
 - If a broken or empty state was saved before the persistence fixes, the user may need to import the workbook once again so a healthy saved state is written.
+- If dates look wrong from older saved imports, clear workbook data and re-import so rows are rebuilt with the current raw Excel date parsing logic.

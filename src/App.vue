@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, toRaw } from 'vue'
 import * as XLSX from 'xlsx'
-import { clearDashboardState, loadDashboardState, saveDashboardState } from './lib/dashboard-db'
+import { loadDashboardState, saveDashboardState } from './lib/dashboard-db'
 
 const approvedHeaders = { 10: 'Approved OT 1.5x', 11: 'Approved OT 2.0x' }
 
@@ -16,32 +16,143 @@ const currentPeriod = ref('all')
 const editKey = ref(null)
 const modalRow = ref(null)
 const editForm = ref({ a15: '', a20: '' })
+const employeeSearch = ref('')
+const managedEmployees = ref([])
+const newEmployeeName = ref('')
+const nameManagerError = ref('')
+const importReport = ref(null)
+const rowDeleteReport = ref(null)
+const selectedRowKeys = ref({})
 const dragOver = ref(false)
 const isHydrating = ref(true)
 const persistenceError = ref('')
 
 const employeeNames = computed(() => Object.keys(allData.value))
+const sortedManagedEmployees = computed(() =>
+  [...managedEmployees.value].sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' })),
+)
+const managedEmployeeLookup = computed(() =>
+  new Map(sortedManagedEmployees.value.map((name) => [normalizeManagedName(name), name])),
+)
 
-const filteredRows = computed(() => {
-  const rows = allData.value[currentSheet.value] ?? []
-  if (currentPeriod.value === 'all') {
+function normalizeManagedName(value) {
+  return String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function compactManagedName(value) {
+  return normalizeManagedName(value).replace(/[^a-z0-9]/g, '')
+}
+
+function getDateKey(date) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+function levenshteinDistance(source, target) {
+  if (source === target) {
+    return 0
+  }
+
+  if (!source.length) {
+    return target.length
+  }
+
+  if (!target.length) {
+    return source.length
+  }
+
+  const previous = Array.from({ length: target.length + 1 }, (_, index) => index)
+
+  for (let row = 1; row <= source.length; row += 1) {
+    let diagonal = previous[0]
+    previous[0] = row
+
+    for (let column = 1; column <= target.length; column += 1) {
+      const nextDiagonal = previous[column]
+      const cost = source[row - 1] === target[column - 1] ? 0 : 1
+      previous[column] = Math.min(
+        previous[column] + 1,
+        previous[column - 1] + 1,
+        diagonal + cost,
+      )
+      diagonal = nextDiagonal
+    }
+  }
+
+  return previous[target.length]
+}
+
+function findManagedNameConflict(candidate, excludedName = '') {
+  const normalizedCandidate = normalizeManagedName(candidate)
+  const compactCandidate = compactManagedName(candidate)
+
+  for (const existingName of managedEmployees.value) {
+    if (existingName === excludedName) {
+      continue
+    }
+
+    const normalizedExisting = normalizeManagedName(existingName)
+    if (normalizedExisting === normalizedCandidate) {
+      return { type: 'duplicate', name: existingName }
+    }
+
+    const compactExisting = compactManagedName(existingName)
+    const longestLength = Math.max(compactCandidate.length, compactExisting.length)
+    if (longestLength < 5) {
+      continue
+    }
+
+    const distance = levenshteinDistance(compactCandidate, compactExisting)
+    const allowedDistance = longestLength >= 8 ? 2 : 1
+    if (distance <= allowedDistance) {
+      return { type: 'typo', name: existingName }
+    }
+  }
+
+  return null
+}
+
+function filterRowsByPeriod(rows, periodKey) {
+  if (periodKey === 'all') {
     return rows
   }
 
-  return rows.filter((row) => periodSat(row.date).toISOString() === currentPeriod.value)
+  return rows.filter((row) => periodSat(row.date).toISOString() === periodKey)
+}
+
+const filteredRows = computed(() => {
+  const rows = allData.value[currentSheet.value] ?? []
+  return [...filterRowsByPeriod(rows, currentPeriod.value)].sort((left, right) => {
+    const timeDifference = right.date.getTime() - left.date.getTime()
+    if (timeDifference !== 0) {
+      return timeDifference
+    }
+
+    return right.ri - left.ri
+  })
 })
 
 const availablePeriods = computed(() => {
-  const rows = allData.value[currentSheet.value] ?? []
   const map = new Map()
 
-  for (const row of rows) {
-    const start = periodSat(row.date)
-    map.set(start.toISOString(), start)
+  for (const rows of Object.values(allData.value)) {
+    for (const row of rows) {
+      const start = periodSat(row.date)
+      map.set(start.toISOString(), start)
+    }
   }
 
   return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]))
 })
+
+const totalRecords = computed(() =>
+  Object.values(allData.value).reduce(
+    (sum, rows) => sum + filterRowsByPeriod(rows, currentPeriod.value).length,
+    0,
+  ),
+)
 
 const summary = computed(() => {
   let daysWorked = 0
@@ -89,6 +200,117 @@ const summary = computed(() => {
   }
 })
 
+const teamSummaryRows = computed(() => {
+  return employeeNames.value
+    .map((sheetName) => {
+      const rows = filterRowsByPeriod(allData.value[sheetName] ?? [], currentPeriod.value)
+      let daysWorked = 0
+      let regularHours = 0
+      let submitted15 = 0
+      let submitted20 = 0
+      let approved15 = 0
+      let approved20 = 0
+      let pending = 0
+
+      for (const row of rows) {
+        const rowType = String(row.type ?? '').toLowerCase()
+        const approved15Value = getEffectiveApproval(row, 'a15')
+        const approved20Value = getEffectiveApproval(row, 'a20')
+
+        if (!rowType.includes('leave') && !rowType.includes('sick')) {
+          daysWorked += 1
+        }
+
+        regularHours += row.regH
+        submitted15 += row.ot15
+        submitted20 += row.ot20
+
+        if (approved15Value != null) {
+          approved15 += approved15Value
+        }
+
+        if (approved20Value != null) {
+          approved20 += approved20Value
+        }
+
+        if ((row.ot15 > 0 || row.ot20 > 0) && approved15Value == null && approved20Value == null) {
+          pending += 1
+        }
+      }
+
+      const firstRow = (allData.value[sheetName] ?? [])[0]
+      const displayName = `${firstRow?.fn ?? ''} ${firstRow?.ln ?? ''}`.trim() || sheetName
+
+      return {
+        sheetName,
+        displayName,
+        rowCount: rows.length,
+        daysWorked,
+        regularHours,
+        submitted15,
+        submitted20,
+        approved15,
+        approved20,
+        pending,
+      }
+    })
+    .sort((a, b) => {
+      if (b.pending !== a.pending) {
+        return b.pending - a.pending
+      }
+
+      return a.displayName.localeCompare(b.displayName)
+    })
+})
+
+const filteredEmployeeSummaries = computed(() => {
+  const query = employeeSearch.value.trim().toLowerCase()
+  if (!query) {
+    return teamSummaryRows.value
+  }
+
+  return teamSummaryRows.value.filter((employee) =>
+    [employee.displayName, employee.sheetName].some((value) => value.toLowerCase().includes(query)),
+  )
+})
+
+const currentEmployeeSummary = computed(() => {
+  return teamSummaryRows.value.find((employee) => employee.sheetName === currentSheet.value) ?? null
+})
+
+const teamTotals = computed(() => {
+  return teamSummaryRows.value.reduce(
+    (totals, employee) => ({
+      rowCount: totals.rowCount + employee.rowCount,
+      regularHours: totals.regularHours + employee.regularHours,
+      submitted15: totals.submitted15 + employee.submitted15,
+      submitted20: totals.submitted20 + employee.submitted20,
+      approved15: totals.approved15 + employee.approved15,
+      approved20: totals.approved20 + employee.approved20,
+      pending: totals.pending + employee.pending,
+    }),
+    {
+      rowCount: 0,
+      regularHours: 0,
+      submitted15: 0,
+      submitted20: 0,
+      approved15: 0,
+      approved20: 0,
+      pending: 0,
+    },
+  )
+})
+
+const selectedVisibleRowKeys = computed(() =>
+  filteredRows.value.map((row) => getRowKey(row)).filter((rowKey) => selectedRowKeys.value[rowKey]),
+)
+
+const selectedRowCount = computed(() => selectedVisibleRowKeys.value.length)
+
+const allVisibleRowsSelected = computed(() =>
+  filteredRows.value.length > 0 && selectedRowCount.value === filteredRows.value.length,
+)
+
 const editedCount = computed(() => Object.keys(mods.value).length)
 
 const hasData = computed(() => employeeNames.value.length > 0)
@@ -124,6 +346,68 @@ onMounted(async () => {
   isHydrating.value = false
 })
 
+async function addManagedEmployee() {
+  const candidate = newEmployeeName.value.trim()
+  if (!candidate) {
+    nameManagerError.value = 'Enter a sheet name before adding it to the approved list.'
+    return
+  }
+
+  const conflict = findManagedNameConflict(candidate)
+  if (conflict?.type === 'duplicate') {
+    nameManagerError.value = `"${conflict.name}" is already in the approved list.`
+    return
+  }
+
+  if (conflict?.type === 'typo') {
+    nameManagerError.value = `"${candidate}" looks too close to "${conflict.name}". Reuse the existing name to avoid typos.`
+    return
+  }
+
+  managedEmployees.value = [...managedEmployees.value, candidate]
+  newEmployeeName.value = ''
+  nameManagerError.value = ''
+  await persistState()
+}
+
+function clearRowSelection() {
+  selectedRowKeys.value = {}
+}
+
+function isRowSelected(rowKey) {
+  return Boolean(selectedRowKeys.value[rowKey])
+}
+
+function toggleRowSelection(rowKey) {
+  selectedRowKeys.value = {
+    ...selectedRowKeys.value,
+    [rowKey]: !selectedRowKeys.value[rowKey],
+  }
+}
+
+function toggleSelectAllVisibleRows() {
+  if (allVisibleRowsSelected.value) {
+    const nextSelected = { ...selectedRowKeys.value }
+    for (const row of filteredRows.value) {
+      delete nextSelected[getRowKey(row)]
+    }
+    selectedRowKeys.value = nextSelected
+    return
+  }
+
+  const nextSelected = { ...selectedRowKeys.value }
+  for (const row of filteredRows.value) {
+    nextSelected[getRowKey(row)] = true
+  }
+  selectedRowKeys.value = nextSelected
+}
+
+async function removeManagedEmployee(name) {
+  managedEmployees.value = managedEmployees.value.filter((employee) => employee !== name)
+  nameManagerError.value = ''
+  await persistState()
+}
+
 function triggerImport() {
   fileInput.value?.click()
 }
@@ -145,33 +429,187 @@ function onDrop(event) {
 }
 
 async function importWorkbook(file) {
-  const buffer = await file.arrayBuffer()
-  applyWorkbookData(buffer, {
-    name: file.name,
-    size: file.size,
-    importedAt: new Date().toISOString(),
-  })
-  workbookFile.value = file.slice(0, file.size, file.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-  mods.value = {}
-  currentPeriod.value = 'all'
-  await persistState()
+  rowDeleteReport.value = null
+  clearRowSelection()
+
+  if (managedEmployees.value.length === 0) {
+    importReport.value = {
+      level: 'error',
+      summary: 'Add at least one approved sheet name before importing a workbook.',
+      details: [],
+    }
+    return
+  }
+
+  try {
+    const buffer = await file.arrayBuffer()
+    const importTime = new Date().toISOString()
+    const result = mergeWorkbookData(buffer, {
+      name: file.name,
+      size: file.size,
+      importedAt: importTime,
+    })
+
+    if (result.nextData && result.nextRawRows) {
+      applyDashboardState(result.nextData, result.nextRawRows, result.nextFileMeta, result.nextSheet)
+      currentPeriod.value = 'all'
+      await persistState()
+    }
+
+    const details = [...result.errors, ...result.warnings]
+    if (result.importedRows > 0) {
+      importReport.value = {
+        level: details.length > 0 ? 'warning' : 'success',
+        summary: `Imported ${result.importedRows} row${result.importedRows === 1 ? '' : 's'} from ${result.importedSheets.length} employee sheet${result.importedSheets.length === 1 ? '' : 's'}.`,
+        details,
+      }
+      return
+    }
+
+    importReport.value = {
+      level: 'error',
+      summary: 'No rows were imported from this workbook.',
+      details,
+    }
+  } catch (error) {
+    console.error('Failed to import workbook', error)
+    importReport.value = {
+      level: 'error',
+      summary: 'The workbook could not be imported.',
+      details: [getErrorMessage(error)],
+    }
+  }
 }
 
 function applyWorkbookData(buffer, nextFileMeta) {
-  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true })
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: false })
   const nextData = {}
   const nextRawRows = {}
 
   for (const sheetName of workbook.SheetNames) {
     const worksheet = workbook.Sheets[sheetName]
-    const rows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: null })
+    const rows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: null, raw: true })
     nextRawRows[sheetName] = rows
     nextData[sheetName] = parseSheetRows(rows, sheetName)
   }
 
+  applyDashboardState(nextData, nextRawRows, nextFileMeta, workbook.SheetNames[0] ?? '')
+}
+
+function mergeWorkbookData(buffer, nextFileMeta) {
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: false })
+  const nextRawRows = cloneForStorage(rawRows.value)
+  const existingDateKeys = new Map(
+    Object.entries(allData.value).map(([sheetName, rows]) => [
+      sheetName,
+      new Set(rows.map((row) => getDateKey(row.date))),
+    ]),
+  )
+  const importedSheets = new Set()
+  const errors = []
+  const warnings = []
+  let importedRows = 0
+
+  for (const originalSheetName of workbook.SheetNames) {
+    const approvedSheetName = managedEmployeeLookup.value.get(normalizeManagedName(originalSheetName))
+    if (!approvedSheetName) {
+      const nearMatch = findManagedNameConflict(originalSheetName)
+      if (nearMatch?.type === 'typo') {
+        errors.push(`Sheet "${originalSheetName}" was skipped because it looks like "${nearMatch.name}". Fix the sheet name typo first.`)
+      } else {
+        errors.push(`Sheet "${originalSheetName}" was skipped because it is not in the approved employee list.`)
+      }
+      continue
+    }
+
+    const targetSheetName = employeeNames.value.find(
+      (sheetName) => normalizeManagedName(sheetName) === normalizeManagedName(approvedSheetName),
+    ) ?? approvedSheetName
+
+    const worksheet = workbook.Sheets[originalSheetName]
+    const rows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: null, raw: true })
+    const parsedRows = parseSheetRows(rows, targetSheetName)
+    if (parsedRows.length === 0) {
+      warnings.push(`Sheet "${originalSheetName}" has no valid timesheet rows to import.`)
+      continue
+    }
+
+    if (!nextRawRows[targetSheetName]) {
+      nextRawRows[targetSheetName] = [
+        Array.isArray(rows[0]) ? [...rows[0]] : [],
+        Array.isArray(rows[1]) ? [...rows[1]] : [],
+      ]
+    }
+
+    if (!existingDateKeys.has(targetSheetName)) {
+      existingDateKeys.set(targetSheetName, new Set())
+    }
+
+    const dateKeys = existingDateKeys.get(targetSheetName)
+    const importedDateKeys = new Set()
+    let sheetImportedRows = 0
+
+    for (const parsedRow of parsedRows) {
+      const dateKey = getDateKey(parsedRow.date)
+      if (dateKeys.has(dateKey) || importedDateKeys.has(dateKey)) {
+        errors.push(`Duplicate date ${formatFullDate(parsedRow.date)} for "${targetSheetName}" was skipped.`)
+        continue
+      }
+
+      const rawRow = rows[parsedRow.ri]
+      nextRawRows[targetSheetName].push(Array.isArray(rawRow) ? [...rawRow] : [])
+      dateKeys.add(dateKey)
+      importedDateKeys.add(dateKey)
+      importedRows += 1
+      sheetImportedRows += 1
+    }
+
+    if (sheetImportedRows > 0) {
+      importedSheets.add(targetSheetName)
+    } else {
+      warnings.push(`Sheet "${originalSheetName}" was skipped because all of its rows already exist.`)
+    }
+  }
+
+  if (importedRows === 0) {
+    return {
+      nextData: null,
+      nextRawRows: null,
+      nextFileMeta: null,
+      nextSheet: currentSheet.value,
+      importedRows,
+      importedSheets: [],
+      errors,
+      warnings,
+    }
+  }
+
+  const nextData = {}
+  for (const [sheetName, rows] of Object.entries(nextRawRows)) {
+    nextData[sheetName] = parseSheetRows(rows, sheetName)
+  }
+
+  const nextSheet = nextData[currentSheet.value]
+    ? currentSheet.value
+    : [...importedSheets][0] ?? Object.keys(nextData)[0] ?? ''
+
+  return {
+    nextData,
+    nextRawRows,
+    nextFileMeta,
+    nextSheet,
+    importedRows,
+    importedSheets: [...importedSheets],
+    errors,
+    warnings,
+  }
+}
+
+function applyDashboardState(nextData, nextRawRows, nextFileMeta, nextSheet) {
   allData.value = nextData
   rawRows.value = nextRawRows
-  currentSheet.value = workbook.SheetNames[0] ?? ''
+  workbookFile.value = null
+  currentSheet.value = nextSheet
   fileMeta.value = nextFileMeta
 }
 
@@ -218,13 +656,53 @@ function parseSheetRows(rows, sheetName) {
 }
 
 function normalizeDate(value) {
-  const date = value instanceof Date ? new Date(value) : new Date(value)
-  if (Number.isNaN(date.getTime())) {
+  if (value instanceof Date) {
+    const normalized = new Date(value.getFullYear(), value.getMonth(), value.getDate())
+    if (value.getHours() >= 12) {
+      normalized.setDate(normalized.getDate() + 1)
+    }
+    return normalized
+  }
+
+  if (typeof value === 'number') {
+    const parsedCode = XLSX.SSF.parse_date_code(value)
+    if (!parsedCode) {
+      return null
+    }
+
+    return new Date(parsedCode.y, parsedCode.m - 1, parsedCode.d)
+  }
+
+  if (typeof value === 'string') {
+    const trimmedValue = value.trim()
+    if (!trimmedValue) {
+      return null
+    }
+
+    const isoMatch = trimmedValue.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/)
+    if (isoMatch) {
+      return new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]))
+    }
+
+    const auMatch = trimmedValue.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/)
+    if (auMatch) {
+      return new Date(Number(auMatch[3]), Number(auMatch[2]) - 1, Number(auMatch[1]))
+    }
+
+    const parsedDate = new Date(trimmedValue)
+    if (!Number.isNaN(parsedDate.getTime())) {
+      return new Date(parsedDate.getFullYear(), parsedDate.getMonth(), parsedDate.getDate())
+    }
+
     return null
   }
 
-  date.setHours(0, 0, 0, 0)
-  return date
+  const parsedDate = new Date(value)
+  if (Number.isNaN(parsedDate.getTime())) {
+    return null
+  }
+
+  return new Date(parsedDate.getFullYear(), parsedDate.getMonth(), parsedDate.getDate())
 }
 
 function toNumber(value) {
@@ -320,11 +798,15 @@ function getNotes(row) {
 function selectSheet(sheetName) {
   currentSheet.value = sheetName
   currentPeriod.value = 'all'
+  clearRowSelection()
+  rowDeleteReport.value = null
   void persistState()
 }
 
 function selectPeriod(periodKey) {
   currentPeriod.value = periodKey
+  clearRowSelection()
+  rowDeleteReport.value = null
   void persistState()
 }
 
@@ -377,6 +859,62 @@ async function saveEdit() {
   await persistState()
 }
 
+async function deleteSelectedRows() {
+  if (!currentSheet.value || selectedRowCount.value === 0) {
+    return
+  }
+
+  const confirmed = window.confirm(
+    `Delete ${selectedRowCount.value} selected row${selectedRowCount.value === 1 ? '' : 's'} from saved workbook data? This updates IndexedDB and cannot be undone.`,
+  )
+  if (!confirmed) {
+    return
+  }
+
+  const nextRawRows = cloneForStorage(rawRows.value)
+  const sheetRows = nextRawRows[currentSheet.value] ? [...nextRawRows[currentSheet.value]] : []
+  const selectedKeys = new Set(selectedVisibleRowKeys.value)
+  const nextMods = cloneForStorage(mods.value)
+  let deletedRows = 0
+
+  for (const row of filteredRows.value) {
+    const rowKey = getRowKey(row)
+    if (!selectedKeys.has(rowKey)) {
+      continue
+    }
+
+    if (sheetRows[row.ri] != null) {
+      sheetRows[row.ri] = null
+      deletedRows += 1
+    }
+    delete nextMods[rowKey]
+  }
+
+  if (deletedRows === 0) {
+    rowDeleteReport.value = {
+      level: 'error',
+      summary: 'No selected rows could be deleted.',
+    }
+    return
+  }
+
+  nextRawRows[currentSheet.value] = sheetRows
+  const nextData = {}
+  for (const [sheetName, rows] of Object.entries(nextRawRows)) {
+    nextData[sheetName] = parseSheetRows(rows, sheetName)
+  }
+
+  mods.value = nextMods
+  applyDashboardState(nextData, nextRawRows, fileMeta.value, currentSheet.value)
+  clearRowSelection()
+  closeModal()
+  rowDeleteReport.value = {
+    level: 'success',
+    summary: `Deleted ${deletedRows} row${deletedRows === 1 ? '' : 's'} from saved workbook data.`,
+  }
+  await persistState()
+}
+
 async function exportWorkbook() {
   if (!fileMeta.value) {
     return
@@ -416,7 +954,6 @@ async function exportWorkbook() {
 
 async function clearSavedData() {
   try {
-    await clearDashboardState()
     allData.value = {}
     rawRows.value = {}
     fileMeta.value = null
@@ -425,7 +962,11 @@ async function clearSavedData() {
     currentSheet.value = ''
     currentPeriod.value = 'all'
     persistenceError.value = ''
+    importReport.value = null
+    rowDeleteReport.value = null
+    clearRowSelection()
     closeModal()
+    await persistState()
   } catch (error) {
     console.error('Failed to clear dashboard state', error)
     persistenceError.value = getErrorMessage(error)
@@ -433,7 +974,7 @@ async function clearSavedData() {
 }
 
 async function persistState() {
-  if (isHydrating.value || !fileMeta.value) {
+  if (isHydrating.value) {
     return
   }
 
@@ -441,6 +982,9 @@ async function persistState() {
     await saveDashboardState({
       fileMeta: cloneForStorage(fileMeta.value),
       workbookFile: workbookFile.value,
+      allData: cloneForStorage(allData.value),
+      rawRows: cloneForStorage(rawRows.value),
+      managedEmployees: cloneForStorage(managedEmployees.value),
       mods: cloneForStorage(mods.value),
       currentSheet: currentSheet.value,
       currentPeriod: currentPeriod.value,
@@ -455,7 +999,24 @@ async function persistState() {
 async function hydrateFromSavedState(savedState) {
   fileMeta.value = savedState.fileMeta ?? null
   workbookFile.value = savedState.workbookFile ?? null
+  managedEmployees.value = savedState.managedEmployees ?? []
   mods.value = savedState.mods ?? {}
+
+  if (savedState.rawRows && Object.keys(savedState.rawRows).length > 0) {
+    rawRows.value = savedState.rawRows
+    if (savedState.allData && Object.keys(savedState.allData).length > 0) {
+      allData.value = reviveSavedData(savedState.allData)
+    } else {
+      const nextData = {}
+      for (const [sheetName, rows] of Object.entries(savedState.rawRows)) {
+        nextData[sheetName] = parseSheetRows(rows, sheetName)
+      }
+      allData.value = nextData
+    }
+    currentSheet.value = savedState.currentSheet ?? Object.keys(allData.value)[0] ?? ''
+    currentPeriod.value = savedState.currentPeriod ?? 'all'
+    return
+  }
 
   if (workbookFile.value instanceof Blob) {
     const buffer = await workbookFile.value.arrayBuffer()
@@ -547,7 +1108,7 @@ function getErrorMessage(error) {
             type="button"
             @click="clearSavedData"
           >
-            Clear saved data
+            Clear workbook data
           </button>
         </div>
       </div>
@@ -562,6 +1123,86 @@ function getErrorMessage(error) {
     >
 
     <main class="w-full px-4 py-8 sm:px-6 xl:px-10">
+      <section
+        v-if="!isHydrating && persistenceError"
+        class="mb-6 rounded-[1.25rem] border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-800"
+      >
+        Local save error: {{ persistenceError }}
+      </section>
+
+      <section
+        v-if="!isHydrating && importReport"
+        class="mb-6 rounded-[1.5rem] border px-5 py-4 shadow-sm"
+        :class="importReport.level === 'error'
+          ? 'border-rose-200 bg-rose-50 text-rose-800'
+          : importReport.level === 'warning'
+            ? 'border-amber-200 bg-amber-50 text-amber-900'
+            : 'border-emerald-200 bg-emerald-50 text-emerald-800'"
+      >
+        <div class="text-sm font-semibold">{{ importReport.summary }}</div>
+        <ul v-if="importReport.details.length > 0" class="mt-3 space-y-1 text-sm">
+          <li v-for="(detail, index) in importReport.details" :key="`${index}-${detail}`">• {{ detail }}</li>
+        </ul>
+      </section>
+
+      <section
+        v-if="!isHydrating"
+        class="mb-6 rounded-[1.5rem] border border-slate-200 bg-white/90 p-5 shadow-sm"
+      >
+        <div class="flex flex-wrap items-start gap-4">
+          <div>
+            <div class="text-xs font-semibold uppercase tracking-[0.24em] text-sky-700">Approved sheet names</div>
+            <h2 class="mt-2 text-xl font-semibold tracking-tight text-slate-950">Manage who can be imported</h2>
+            <p class="mt-2 max-w-3xl text-sm leading-6 text-slate-600">
+              Add the exact sheet names you allow in the dashboard. Imports only accept approved names,
+              close typos are blocked, and duplicate dates for the same person are skipped.
+            </p>
+          </div>
+          <form class="ml-auto flex w-full max-w-xl flex-col gap-3 sm:flex-row" @submit.prevent="addManagedEmployee">
+            <input
+              v-model="newEmployeeName"
+              class="min-w-0 flex-1 rounded-full border border-slate-300 bg-white px-4 py-2 text-sm text-slate-700 outline-none transition focus:border-sky-400 focus:ring-4 focus:ring-sky-100"
+              placeholder="Add approved sheet name"
+              type="text"
+            >
+            <button
+              class="inline-flex items-center justify-center rounded-full border border-sky-200 bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-700"
+              type="submit"
+            >
+              Add name
+            </button>
+          </form>
+        </div>
+        <div
+          v-if="nameManagerError"
+          class="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+        >
+          {{ nameManagerError }}
+        </div>
+        <div
+          v-if="sortedManagedEmployees.length === 0"
+          class="mt-4 rounded-2xl border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-sm text-slate-600"
+        >
+          No approved names yet. Add the employee sheet names here before importing any workbook.
+        </div>
+        <div v-else class="mt-4 flex flex-wrap gap-2">
+          <div
+            v-for="name in sortedManagedEmployees"
+            :key="name"
+            class="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700"
+          >
+            <span class="font-medium">{{ name }}</span>
+            <button
+              class="rounded-full bg-white px-2 py-0.5 text-xs font-semibold text-rose-700 ring-1 ring-rose-200 transition hover:bg-rose-50"
+              type="button"
+              @click="removeManagedEmployee(name)"
+            >
+              Remove
+            </button>
+          </div>
+        </div>
+      </section>
+
       <section
         v-if="isHydrating"
         class="mx-auto max-w-5xl rounded-[2rem] border border-slate-200 bg-white/90 p-10 shadow-[0_24px_80px_-48px_rgba(15,23,42,0.45)]"
@@ -600,8 +1241,8 @@ function getErrorMessage(error) {
           </h2>
           <p class="mx-auto mt-4 max-w-2xl text-sm leading-7 text-slate-600">
             Drop an Excel file here or click to browse. Each worksheet should be named after the
-            employee's last name. Imported workbook data and PMO approvals are saved in IndexedDB so
-            the dashboard restores after refresh.
+            approved employee sheet name. Unapproved sheets or typo names are skipped, and duplicate
+            dates for the same employee are blocked.
           </p>
           <div class="mt-8 flex flex-wrap justify-center gap-3 text-xs font-medium text-slate-600">
             <span class="rounded-full border border-slate-200 bg-white px-4 py-2">Multi-sheet import</span>
@@ -613,13 +1254,6 @@ function getErrorMessage(error) {
       </section>
 
       <section v-else class="space-y-6">
-        <div
-          v-if="persistenceError"
-          class="rounded-[1.25rem] border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-800"
-        >
-          Local save error: {{ persistenceError }}
-        </div>
-
         <div class="rounded-[1.5rem] border border-slate-200 bg-white/90 p-5 shadow-sm">
           <div class="flex flex-wrap items-center gap-3">
             <div class="rounded-full bg-sky-100 px-3 py-1 text-xs font-semibold uppercase tracking-[0.22em] text-sky-700">
@@ -628,7 +1262,7 @@ function getErrorMessage(error) {
             <div class="text-sm font-semibold text-slate-900">{{ fileMeta?.name }}</div>
             <div class="text-sm text-slate-500">
               {{ employeeNames.length }} employees ·
-              {{ Object.values(allData).reduce((sum, rows) => sum + rows.length, 0) }} records
+              {{ totalRecords }} records
             </div>
             <div class="ml-auto text-sm text-slate-500">
               Saved {{ new Date(fileMeta.importedAt).toLocaleString('en-AU') }}
@@ -636,25 +1270,124 @@ function getErrorMessage(error) {
           </div>
         </div>
 
-        <div class="overflow-x-auto">
-          <div class="inline-flex min-w-full gap-2 rounded-full bg-white/80 p-2 shadow-sm ring-1 ring-slate-200">
-            <button
-              v-for="sheetName in employeeNames"
-              :key="sheetName"
-              class="rounded-full px-4 py-2 text-sm font-medium transition"
-              :class="sheetName === currentSheet ? 'bg-sky-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'"
-              type="button"
-              @click="selectSheet(sheetName)"
-            >
-              {{ sheetName }}
-              <span class="ml-1 text-xs opacity-75">{{ allData[sheetName].length }}</span>
-            </button>
+        <section class="rounded-[1.5rem] border border-slate-200 bg-white/90 shadow-sm">
+          <div class="flex flex-wrap items-center gap-3 border-b border-slate-200 px-5 py-4">
+            <div>
+              <div class="text-xs font-semibold uppercase tracking-[0.24em] text-sky-700">Team summary</div>
+              <div class="text-sm text-slate-500">Quickly switch employees and spot approvals that still need PMO action.</div>
+            </div>
+            <label class="ml-auto w-full max-w-sm sm:w-auto">
+              <span class="sr-only">Search employee</span>
+              <input
+                v-model="employeeSearch"
+                class="w-full rounded-full border border-slate-300 bg-white px-4 py-2 text-sm text-slate-700 outline-none transition focus:border-sky-400 focus:ring-4 focus:ring-sky-100"
+                placeholder="Search employee or sheet name"
+                type="text"
+              >
+            </label>
           </div>
-        </div>
+          <div class="grid gap-4 border-b border-slate-200 px-5 py-4 md:grid-cols-4">
+            <article class="rounded-[1.25rem] bg-slate-50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Employees</div>
+              <div class="mt-2 text-2xl font-semibold text-slate-950">{{ employeeNames.length }}</div>
+              <p class="mt-1 text-sm text-slate-500">{{ filteredEmployeeSummaries.length }} visible</p>
+            </article>
+            <article class="rounded-[1.25rem] bg-slate-50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Records</div>
+              <div class="mt-2 text-2xl font-semibold text-slate-950">{{ teamTotals.rowCount }}</div>
+              <p class="mt-1 text-sm text-slate-500">{{ teamTotals.regularHours.toFixed(1) }} regular hrs</p>
+            </article>
+            <article class="rounded-[1.25rem] bg-amber-50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-[0.22em] text-amber-700">Submitted OT</div>
+              <div class="mt-2 text-2xl font-semibold text-amber-900">
+                {{ (teamTotals.submitted15 + teamTotals.submitted20).toFixed(1) }}
+              </div>
+              <p class="mt-1 text-sm text-amber-700">1.5x + 2.0x hrs</p>
+            </article>
+            <article class="rounded-[1.25rem] p-4" :class="teamTotals.pending > 0 ? 'bg-rose-50' : 'bg-emerald-50'">
+              <div class="text-xs font-semibold uppercase tracking-[0.22em]" :class="teamTotals.pending > 0 ? 'text-rose-700' : 'text-emerald-700'">
+                {{ teamTotals.pending > 0 ? 'Pending approvals' : 'PMO approvals complete' }}
+              </div>
+              <div class="mt-2 text-2xl font-semibold" :class="teamTotals.pending > 0 ? 'text-rose-900' : 'text-emerald-900'">
+                {{ teamTotals.pending > 0 ? teamTotals.pending : (teamTotals.approved15 + teamTotals.approved20).toFixed(1) }}
+              </div>
+              <p class="mt-1 text-sm" :class="teamTotals.pending > 0 ? 'text-rose-700' : 'text-emerald-700'">
+                {{ teamTotals.pending > 0 ? 'rows still need review' : 'approved OT hrs total' }}
+              </p>
+            </article>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="min-w-full text-left text-sm">
+              <thead class="bg-slate-50 text-slate-600">
+                <tr>
+                  <th class="px-5 py-3 font-semibold">Employee</th>
+                  <th class="px-4 py-3 font-semibold">Records</th>
+                  <th class="px-4 py-3 font-semibold">Days</th>
+                  <th class="px-4 py-3 font-semibold">Regular</th>
+                  <th class="px-4 py-3 font-semibold text-amber-800">OT submitted</th>
+                  <th class="px-4 py-3 font-semibold text-emerald-800">OT approved</th>
+                  <th class="px-4 py-3 font-semibold">Pending</th>
+                  <th class="px-5 py-3 font-semibold text-right">Open</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="filteredEmployeeSummaries.length === 0">
+                  <td class="px-5 py-10 text-center text-slate-500" colspan="8">
+                    No employees match that search.
+                  </td>
+                </tr>
+                <tr
+                  v-for="employee in filteredEmployeeSummaries"
+                  :key="employee.sheetName"
+                  class="border-t border-slate-200"
+                  :class="employee.sheetName === currentSheet ? 'bg-sky-50/70' : 'bg-white'"
+                >
+                  <td class="px-5 py-4">
+                    <div class="font-semibold text-slate-900">{{ employee.displayName }}</div>
+                    <div class="text-xs uppercase tracking-[0.18em] text-slate-400">{{ employee.sheetName }}</div>
+                  </td>
+                  <td class="px-4 py-4 font-mono text-slate-700">{{ employee.rowCount }}</td>
+                  <td class="px-4 py-4 font-mono text-slate-700">{{ employee.daysWorked }}</td>
+                  <td class="px-4 py-4 font-mono text-slate-700">{{ employee.regularHours.toFixed(1) }}</td>
+                  <td class="px-4 py-4 font-mono text-amber-700">
+                    {{ (employee.submitted15 + employee.submitted20).toFixed(1) }}
+                  </td>
+                  <td class="px-4 py-4 font-mono text-emerald-700">
+                    {{ (employee.approved15 + employee.approved20).toFixed(1) }}
+                  </td>
+                  <td class="px-4 py-4">
+                    <span
+                      class="inline-flex rounded-full px-3 py-1 text-xs font-semibold"
+                      :class="employee.pending > 0 ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'"
+                    >
+                      {{ employee.pending > 0 ? `${employee.pending} pending` : 'Complete' }}
+                    </span>
+                  </td>
+                  <td class="px-5 py-4 text-right">
+                    <button
+                      class="rounded-full border px-4 py-2 text-sm font-medium transition"
+                      :class="employee.sheetName === currentSheet
+                        ? 'border-sky-200 bg-sky-600 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-sky-300 hover:text-sky-700'"
+                      type="button"
+                      @click="selectSheet(employee.sheetName)"
+                    >
+                      {{ employee.sheetName === currentSheet ? 'Viewing' : 'Open' }}
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
 
         <div>
-          <div class="mb-3 text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">
-            Pay period
+          <div class="mb-3 flex flex-wrap items-center gap-3">
+            <div>
+              <div class="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">Selected employee</div>
+              <div class="text-lg font-semibold text-slate-950">{{ currentEmployeeSummary?.displayName ?? currentSheet }}</div>
+            </div>
+            <div class="text-sm text-slate-500">Filter the detailed view by pay period.</div>
           </div>
           <div class="flex flex-wrap gap-2">
             <button
@@ -724,14 +1457,43 @@ function getErrorMessage(error) {
         <section class="rounded-[1.5rem] border border-slate-200 bg-white shadow-sm">
           <div class="flex flex-wrap items-center gap-3 border-b border-slate-200 px-5 py-4">
             <div class="text-sm font-medium text-slate-700">{{ recordLabel }}</div>
+            <div class="text-sm text-slate-500">{{ selectedRowCount }} selected</div>
+            <button
+              class="rounded-full border px-4 py-2 text-sm font-medium transition"
+              :class="selectedRowCount > 0
+                ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                : 'cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400'"
+              :disabled="selectedRowCount === 0"
+              type="button"
+              @click="deleteSelectedRows"
+            >
+              Delete selected
+            </button>
             <div class="ml-auto text-xs font-medium text-slate-500">
               Amber = submitted OT · Green = approved OT
             </div>
+          </div>
+          <div
+            v-if="rowDeleteReport"
+            class="border-b px-5 py-3 text-sm"
+            :class="rowDeleteReport.level === 'error'
+              ? 'border-rose-200 bg-rose-50 text-rose-800'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'"
+          >
+            {{ rowDeleteReport.summary }}
           </div>
           <div class="max-h-[70vh] overflow-auto">
             <table class="min-w-full border-separate border-spacing-0 text-left text-sm">
               <thead class="sticky top-0 z-10 bg-slate-100 text-slate-700">
                 <tr>
+                  <th class="px-4 py-3 font-semibold">
+                    <input
+                      :checked="allVisibleRowsSelected"
+                      class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      type="checkbox"
+                      @change="toggleSelectAllVisibleRows"
+                    >
+                  </th>
                   <th class="px-4 py-3 font-semibold">Date</th>
                   <th class="px-4 py-3 font-semibold">Day</th>
                   <th class="px-4 py-3 font-semibold">Type</th>
@@ -753,7 +1515,7 @@ function getErrorMessage(error) {
               </thead>
               <tbody>
                 <tr v-if="filteredRows.length === 0">
-                  <td class="px-4 py-16 text-center text-slate-500" colspan="17">
+                  <td class="px-4 py-16 text-center text-slate-500" colspan="18">
                     No records found for this period.
                   </td>
                 </tr>
@@ -761,8 +1523,18 @@ function getErrorMessage(error) {
                   v-for="row in filteredRows"
                   :key="getRowKey(row)"
                   class="border-t border-slate-200"
-                  :class="mods[getRowKey(row)] ? 'bg-emerald-50/40' : 'bg-white'"
+                  :class="isRowSelected(getRowKey(row))
+                    ? 'bg-sky-50/70'
+                    : mods[getRowKey(row)] ? 'bg-emerald-50/40' : 'bg-white'"
                 >
+                  <td class="px-4 py-3">
+                    <input
+                      :checked="isRowSelected(getRowKey(row))"
+                      class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      type="checkbox"
+                      @change="toggleRowSelection(getRowKey(row))"
+                    >
+                  </td>
                   <td class="whitespace-nowrap px-4 py-3 font-mono text-slate-700">{{ formatShortDate(row.date) }}</td>
                   <td class="whitespace-nowrap px-4 py-3 text-slate-500">{{ formatWeekday(row.date) }}</td>
                   <td class="whitespace-nowrap px-4 py-3">
