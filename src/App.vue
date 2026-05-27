@@ -4,6 +4,8 @@ import * as XLSX from 'xlsx'
 import { loadDashboardState, saveDashboardState } from './lib/dashboard-db'
 
 const approvedHeaders = { 10: 'Approved OT 1.5x', 11: 'Approved OT 2.0x' }
+const sampleWorkbookUrl = `${import.meta.env.BASE_URL}sample.xlsx`
+const allSheetsKey = '__all__'
 
 const fileInput = ref(null)
 const allData = ref({})
@@ -12,7 +14,7 @@ const fileMeta = ref(null)
 const workbookFile = ref(null)
 const mods = ref({})
 const currentSheet = ref('')
-const currentPeriod = ref('all')
+const currentPeriods = ref([])
 const editKey = ref(null)
 const modalRow = ref(null)
 const editForm = ref({ a15: '', a20: '' })
@@ -26,6 +28,47 @@ const selectedRowKeys = ref({})
 const dragOver = ref(false)
 const isHydrating = ref(true)
 const persistenceError = ref('')
+const visibleColumnKeys = ref([])
+const visibleTeamSummaryColumnKeys = ref([])
+
+const teamSummaryColumnDefs = [
+  { key: 'employee', label: 'Employee', cellClass: 'px-5 py-4' },
+  { key: 'rowCount', label: 'Records', cellClass: 'px-4 py-4 tabular-nums text-slate-700' },
+  { key: 'daysWorked', label: 'Days', cellClass: 'px-4 py-4 tabular-nums text-slate-700' },
+  { key: 'regularHours', label: 'Regular', cellClass: 'px-4 py-4 tabular-nums text-slate-700' },
+  { key: 'submitted15', label: 'OT 1.5x sub', cellClass: 'px-4 py-4 tabular-nums text-amber-700', tone: 'text-amber-800' },
+  { key: 'submitted20', label: 'OT 2.0x sub', cellClass: 'px-4 py-4 tabular-nums text-amber-700', tone: 'text-amber-800' },
+  { key: 'approved15', label: 'OT 1.5x approved by PMO', cellClass: 'px-4 py-4 tabular-nums text-emerald-700', tone: 'text-emerald-800' },
+  { key: 'approved20', label: 'OT 2.0x approved by PMO', cellClass: 'px-4 py-4 tabular-nums text-emerald-700', tone: 'text-emerald-800' },
+  { key: 'pending', label: 'Pending', cellClass: 'px-4 py-4' },
+]
+
+const defaultVisibleTeamSummaryColumnKeys = teamSummaryColumnDefs.map((column) => column.key)
+
+const detailColumnDefs = [
+  { key: 'fn', label: 'First name', cellClass: 'whitespace-nowrap px-4 py-3 text-slate-700' },
+  { key: 'ln', label: 'Last name', cellClass: 'whitespace-nowrap px-4 py-3 text-slate-700' },
+  { key: 'type', label: 'Type', tone: 'text-slate-700' },
+  { key: 'date', label: 'Date', cellClass: 'whitespace-nowrap px-4 py-3 tabular-nums text-slate-700' },
+  { key: 'day', label: 'Day', cellClass: 'whitespace-nowrap px-4 py-3 text-slate-500' },
+  { key: 'in_', label: 'In', cellClass: 'whitespace-nowrap px-4 py-3 tabular-nums text-slate-700' },
+  { key: 'out_', label: 'Out', cellClass: 'whitespace-nowrap px-4 py-3 tabular-nums text-slate-700' },
+  { key: 'shiftH', label: 'Shift hrs', cellClass: 'whitespace-nowrap px-4 py-3 tabular-nums text-slate-700' },
+  { key: 'regH', label: 'Reg hrs', tone: 'text-slate-700' },
+  { key: 'ot15', label: 'OT 1.5x sub', tone: 'text-amber-800' },
+  { key: 'ot20', label: 'OT 2.0x sub', tone: 'text-amber-800' },
+  { key: 'a15', label: 'OT 1.5x approved by PMO', tone: 'text-emerald-800' },
+  { key: 'a20', label: 'OT 2.0x approved by PMO', tone: 'text-emerald-800' },
+  { key: 'shiftType', label: 'Shift type', cellClass: 'whitespace-nowrap px-4 py-3 text-slate-600' },
+  { key: 'checkNote', label: 'Check note', cellClass: 'max-w-72 px-4 py-3 whitespace-normal break-words text-slate-500', title: true },
+  { key: 'site', label: 'Site', cellClass: 'whitespace-nowrap px-4 py-3 text-slate-700' },
+  { key: 'lafha', label: 'LAFHA', cellClass: 'whitespace-nowrap px-4 py-3 text-slate-600' },
+  { key: 'jobNo', label: 'Job no.', cellClass: 'whitespace-nowrap px-4 py-3 tabular-nums text-slate-600' },
+  { key: 'empNote', label: 'Employee note', cellClass: 'max-w-80 px-4 py-3 whitespace-normal break-words text-slate-500', title: true },
+  { key: 'mgrNote', label: 'Manager note', cellClass: 'max-w-80 px-4 py-3 whitespace-normal break-words text-slate-500', title: true },
+]
+
+const defaultVisibleColumnKeys = detailColumnDefs.map((column) => column.key)
 
 const employeeNames = computed(() => Object.keys(allData.value))
 const sortedManagedEmployees = computed(() =>
@@ -48,6 +91,18 @@ function getDateKey(date) {
   const month = String(date.getMonth() + 1).padStart(2, '0')
   const day = String(date.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
+}
+
+function downloadBlob(blob, filename) {
+  const objectUrl = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = objectUrl
+  link.download = filename
+  link.style.display = 'none'
+  document.body.append(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
 }
 
 function levenshteinDistance(source, target) {
@@ -114,17 +169,20 @@ function findManagedNameConflict(candidate, excludedName = '') {
   return null
 }
 
-function filterRowsByPeriod(rows, periodKey) {
-  if (periodKey === 'all') {
+function filterRowsByPeriod(rows, periodKeys) {
+  if (!Array.isArray(periodKeys) || periodKeys.length === 0) {
     return rows
   }
 
-  return rows.filter((row) => periodSat(row.date).toISOString() === periodKey)
+  const selectedPeriods = new Set(periodKeys)
+  return rows.filter((row) => selectedPeriods.has(periodSat(row.date).toISOString()))
 }
 
 const filteredRows = computed(() => {
-  const rows = allData.value[currentSheet.value] ?? []
-  return [...filterRowsByPeriod(rows, currentPeriod.value)].sort((left, right) => {
+  const rows = currentSheet.value === allSheetsKey
+    ? Object.values(allData.value).flatMap((sheetRows) => sheetRows)
+    : allData.value[currentSheet.value] ?? []
+  return [...filterRowsByPeriod(rows, currentPeriods.value)].sort((left, right) => {
     const timeDifference = right.date.getTime() - left.date.getTime()
     if (timeDifference !== 0) {
       return timeDifference
@@ -149,7 +207,7 @@ const availablePeriods = computed(() => {
 
 const totalRecords = computed(() =>
   Object.values(allData.value).reduce(
-    (sum, rows) => sum + filterRowsByPeriod(rows, currentPeriod.value).length,
+    (sum, rows) => sum + filterRowsByPeriod(rows, currentPeriods.value).length,
     0,
   ),
 )
@@ -203,7 +261,7 @@ const summary = computed(() => {
 const teamSummaryRows = computed(() => {
   return employeeNames.value
     .map((sheetName) => {
-      const rows = filterRowsByPeriod(allData.value[sheetName] ?? [], currentPeriod.value)
+      const rows = filterRowsByPeriod(allData.value[sheetName] ?? [], currentPeriods.value)
       let daysWorked = 0
       let regularHours = 0
       let submitted15 = 0
@@ -274,7 +332,12 @@ const filteredEmployeeSummaries = computed(() => {
   )
 })
 
+const isViewingAllEmployees = computed(() => currentSheet.value === allSheetsKey)
+
 const currentEmployeeSummary = computed(() => {
+  if (isViewingAllEmployees.value) {
+    return null
+  }
   return teamSummaryRows.value.find((employee) => employee.sheetName === currentSheet.value) ?? null
 })
 
@@ -314,6 +377,40 @@ const allVisibleRowsSelected = computed(() =>
 const editedCount = computed(() => Object.keys(mods.value).length)
 
 const hasData = computed(() => employeeNames.value.length > 0)
+const visibleTeamSummaryColumns = computed(() => {
+  const selectedKeys = new Set(
+    visibleTeamSummaryColumnKeys.value.length > 0
+      ? visibleTeamSummaryColumnKeys.value
+      : defaultVisibleTeamSummaryColumnKeys,
+  )
+
+  return teamSummaryColumnDefs.filter((column) => selectedKeys.has(column.key))
+})
+const visibleTeamSummaryColumnCountLabel = computed(
+  () => `${visibleTeamSummaryColumns.value.length} of ${teamSummaryColumnDefs.length} visible`,
+)
+const visibleDetailColumns = computed(() => {
+  const selectedKeys = new Set(
+    visibleColumnKeys.value.length > 0 ? visibleColumnKeys.value : defaultVisibleColumnKeys,
+  )
+
+  return detailColumnDefs.filter((column) => selectedKeys.has(column.key))
+})
+const visibleColumnCountLabel = computed(
+  () => `${visibleDetailColumns.value.length} of ${detailColumnDefs.length} visible`,
+)
+const selectedPeriodLabel = computed(() => {
+  if (currentPeriods.value.length === 0) {
+    return 'All periods'
+  }
+
+  if (currentPeriods.value.length === 1) {
+    const match = availablePeriods.value.find(([periodKey]) => periodKey === currentPeriods.value[0])
+    return match ? getPeriodLabel(match[1]) : '1 period selected'
+  }
+
+  return `${currentPeriods.value.length} periods selected`
+})
 
 const recordLabel = computed(() => {
   const count = filteredRows.value.length
@@ -412,6 +509,25 @@ function triggerImport() {
   fileInput.value?.click()
 }
 
+async function downloadSampleWorkbook() {
+  try {
+    const response = await fetch(sampleWorkbookUrl)
+    if (!response.ok) {
+      throw new Error(`Sample download failed with status ${response.status}`)
+    }
+
+    const blob = await response.blob()
+    downloadBlob(blob, 'sample.xlsx')
+  } catch (error) {
+    console.error('Failed to download sample workbook', error)
+    importReport.value = {
+      level: 'error',
+      summary: 'The sample workbook could not be downloaded.',
+      details: [getErrorMessage(error)],
+    }
+  }
+}
+
 function onFileChange(event) {
   const [file] = event.target.files ?? []
   if (file) {
@@ -452,7 +568,7 @@ async function importWorkbook(file) {
 
     if (result.nextData && result.nextRawRows) {
       applyDashboardState(result.nextData, result.nextRawRows, result.nextFileMeta, result.nextSheet)
-      currentPeriod.value = 'all'
+      currentPeriods.value = []
       await persistState()
     }
 
@@ -791,20 +907,172 @@ function getTypeBadgeClass(type) {
   return 'bg-slate-100 text-slate-700 ring-slate-200'
 }
 
+function isColumnVisible(columnKey) {
+  const selectedKeys = visibleColumnKeys.value.length > 0
+    ? visibleColumnKeys.value
+    : defaultVisibleColumnKeys
+  return selectedKeys.includes(columnKey)
+}
+
+function isTeamSummaryColumnVisible(columnKey) {
+  const selectedKeys = visibleTeamSummaryColumnKeys.value.length > 0
+    ? visibleTeamSummaryColumnKeys.value
+    : defaultVisibleTeamSummaryColumnKeys
+  return selectedKeys.includes(columnKey)
+}
+
+function toggleTeamSummaryColumnVisibility(columnKey) {
+  const currentKeys = visibleTeamSummaryColumnKeys.value.length > 0
+    ? [...visibleTeamSummaryColumnKeys.value]
+    : [...defaultVisibleTeamSummaryColumnKeys]
+
+  if (currentKeys.includes(columnKey)) {
+    if (currentKeys.length === 1) {
+      return
+    }
+    visibleTeamSummaryColumnKeys.value = currentKeys.filter((key) => key !== columnKey)
+  } else {
+    visibleTeamSummaryColumnKeys.value = teamSummaryColumnDefs
+      .map((column) => column.key)
+      .filter((key) => key === columnKey || currentKeys.includes(key))
+  }
+
+  void persistState()
+}
+
+function showAllTeamSummaryColumns() {
+  visibleTeamSummaryColumnKeys.value = [...defaultVisibleTeamSummaryColumnKeys]
+  void persistState()
+}
+
+function getTeamSummaryValue(employee, columnKey) {
+  switch (columnKey) {
+    case 'employee':
+      return employee.displayName
+    case 'rowCount':
+    case 'daysWorked':
+    case 'pending':
+      return employee[columnKey]
+    case 'regularHours':
+      return employee.regularHours.toFixed(1)
+    case 'submitted15':
+      return employee.submitted15.toFixed(1)
+    case 'submitted20':
+      return employee.submitted20.toFixed(1)
+    case 'approved15':
+      return employee.approved15.toFixed(1)
+    case 'approved20':
+      return employee.approved20.toFixed(1)
+    default:
+      return ''
+  }
+}
+
+function toggleColumnVisibility(columnKey) {
+  const currentKeys = visibleColumnKeys.value.length > 0
+    ? [...visibleColumnKeys.value]
+    : [...defaultVisibleColumnKeys]
+
+  if (currentKeys.includes(columnKey)) {
+    if (currentKeys.length === 1) {
+      return
+    }
+    visibleColumnKeys.value = currentKeys.filter((key) => key !== columnKey)
+  } else {
+    visibleColumnKeys.value = detailColumnDefs
+      .map((column) => column.key)
+      .filter((key) => key === columnKey || currentKeys.includes(key))
+  }
+
+  void persistState()
+}
+
+function showAllColumns() {
+  visibleColumnKeys.value = [...defaultVisibleColumnKeys]
+  void persistState()
+}
+
+function getColumnValue(row, columnKey) {
+  switch (columnKey) {
+    case 'date':
+      return formatShortDate(row.date)
+    case 'day':
+      return formatWeekday(row.date)
+    case 'regH':
+    case 'ot15':
+    case 'ot20':
+      return formatHours(row[columnKey])
+    case 'a15':
+    case 'a20': {
+      const approval = getEffectiveApproval(row, columnKey)
+      return approval != null ? approval.toFixed(1) : '—'
+    }
+    default:
+      return row[columnKey] || '—'
+  }
+}
+
+function getColumnCellClass(row, column) {
+  if (column.cellClass) {
+    return column.cellClass
+  }
+
+  switch (column.key) {
+    case 'type':
+      return 'whitespace-nowrap px-4 py-3'
+    case 'regH':
+      return 'whitespace-nowrap px-4 py-3 tabular-nums text-slate-700'
+    case 'ot15':
+      return `whitespace-nowrap px-4 py-3 tabular-nums ${row.ot15 > 0 ? 'font-semibold text-amber-700' : 'text-slate-400'}`
+    case 'ot20':
+      return `whitespace-nowrap px-4 py-3 tabular-nums ${row.ot20 > 0 ? 'font-semibold text-amber-700' : 'text-slate-400'}`
+    case 'a15':
+      return `whitespace-nowrap px-4 py-3 tabular-nums ${getEffectiveApproval(row, 'a15') != null ? 'font-semibold text-emerald-700' : 'text-slate-400'}`
+    case 'a20':
+      return `whitespace-nowrap px-4 py-3 tabular-nums ${getEffectiveApproval(row, 'a20') != null ? 'font-semibold text-emerald-700' : 'text-slate-400'}`
+    default:
+      return 'whitespace-nowrap px-4 py-3 text-slate-700'
+  }
+}
+
 function getNotes(row) {
   return [row.empNote, row.mgrNote ? `Mgr: ${row.mgrNote}` : ''].filter(Boolean).join(' · ')
 }
 
 function selectSheet(sheetName) {
   currentSheet.value = sheetName
-  currentPeriod.value = 'all'
+  currentPeriods.value = []
   clearRowSelection()
   rowDeleteReport.value = null
   void persistState()
 }
 
-function selectPeriod(periodKey) {
-  currentPeriod.value = periodKey
+function selectAllSheets() {
+  currentSheet.value = allSheetsKey
+  currentPeriods.value = []
+  clearRowSelection()
+  rowDeleteReport.value = null
+  void persistState()
+}
+
+function isPeriodSelected(periodKey) {
+  return currentPeriods.value.includes(periodKey)
+}
+
+function clearPeriodSelection() {
+  currentPeriods.value = []
+  clearRowSelection()
+  rowDeleteReport.value = null
+  void persistState()
+}
+
+function togglePeriodSelection(periodKey) {
+  if (isPeriodSelected(periodKey)) {
+    currentPeriods.value = currentPeriods.value.filter((key) => key !== periodKey)
+  } else {
+    currentPeriods.value = [...currentPeriods.value, periodKey]
+  }
+
   clearRowSelection()
   rowDeleteReport.value = null
   void persistState()
@@ -860,7 +1128,7 @@ async function saveEdit() {
 }
 
 async function deleteSelectedRows() {
-  if (!currentSheet.value || selectedRowCount.value === 0) {
+  if (!currentSheet.value || currentSheet.value === allSheetsKey || selectedRowCount.value === 0) {
     return
   }
 
@@ -920,36 +1188,92 @@ async function exportWorkbook() {
     return
   }
 
-  const workbook = XLSX.utils.book_new()
+  try {
+    const workbook = XLSX.utils.book_new()
 
-  for (const [sheetName, rows] of Object.entries(rawRows.value)) {
-    const sheetRows = rows.map((row) => (row ? [...row] : []))
+    for (const [sheetName, rows] of Object.entries(rawRows.value)) {
+      const sheetRows = rows.map((row) => (row ? [...row] : []))
 
-    for (const parsedRow of allData.value[sheetName] ?? []) {
-      const rowKey = getRowKey(parsedRow)
-      const mod = mods.value[rowKey]
-      if (!mod) {
-        continue
-      }
+      for (const parsedRow of allData.value[sheetName] ?? []) {
+        const rowKey = getRowKey(parsedRow)
+        const mod = mods.value[rowKey]
+        if (!mod) {
+          continue
+        }
 
-      if (sheetRows[parsedRow.ri] == null) {
-        sheetRows[parsedRow.ri] = []
-      }
+        if (sheetRows[parsedRow.ri] == null) {
+          sheetRows[parsedRow.ri] = []
+        }
 
-      for (const [columnIndex, headerLabel] of Object.entries(approvedHeaders)) {
-        const key = columnIndex === '10' ? 'a15' : 'a20'
-        sheetRows[parsedRow.ri][Number(columnIndex)] = mod[key]
-        if (sheetRows[1]) {
-          sheetRows[1][Number(columnIndex)] = headerLabel
+        for (const [columnIndex, headerLabel] of Object.entries(approvedHeaders)) {
+          const key = columnIndex === '10' ? 'a15' : 'a20'
+          sheetRows[parsedRow.ri][Number(columnIndex)] = mod[key]
+          if (sheetRows[1]) {
+            sheetRows[1][Number(columnIndex)] = headerLabel
+          }
         }
       }
+
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(sheetRows), sheetName)
     }
 
-    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(sheetRows), sheetName)
+    const exportedArray = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' })
+    const exportDate = new Date().toISOString().slice(0, 10)
+    const sourceName = String(fileMeta.value.name ?? 'Timesheet').replace(/\.(xlsx|xls)$/i, '')
+    downloadBlob(
+      new Blob([exportedArray], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      `${sourceName}_PMO_${exportDate}.xlsx`,
+    )
+  } catch (error) {
+    console.error('Failed to export workbook', error)
+    importReport.value = {
+      level: 'error',
+      summary: 'The workbook could not be exported.',
+      details: [getErrorMessage(error)],
+    }
   }
+}
 
-  const exportDate = new Date().toISOString().slice(0, 10)
-  XLSX.writeFile(workbook, `Timesheet_PMO_${exportDate}.xlsx`)
+async function exportTeamSummaryWorkbook() {
+  try {
+    const visibleColumns = visibleTeamSummaryColumns.value
+    const headerRow = visibleColumns.map((column) => column.label)
+    const summaryRows = filteredEmployeeSummaries.value.map((employee) =>
+      visibleColumns.map((column) => {
+        if (column.key === 'employee') {
+          return `${employee.displayName} (${employee.sheetName})`
+        }
+
+        if (column.key === 'pending') {
+          return employee.pending > 0 ? `${employee.pending} pending` : 'Complete'
+        }
+
+        return getTeamSummaryValue(employee, column.key)
+      }),
+    )
+
+    const workbook = XLSX.utils.book_new()
+    const worksheet = XLSX.utils.aoa_to_sheet([headerRow, ...summaryRows])
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Team Summary')
+
+    const exportedArray = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' })
+    const exportDate = new Date().toISOString().slice(0, 10)
+    downloadBlob(
+      new Blob([exportedArray], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      `Team_Summary_${exportDate}.xlsx`,
+    )
+  } catch (error) {
+    console.error('Failed to export team summary workbook', error)
+    importReport.value = {
+      level: 'error',
+      summary: 'The team summary could not be exported.',
+      details: [getErrorMessage(error)],
+    }
+  }
 }
 
 async function clearSavedData() {
@@ -960,7 +1284,7 @@ async function clearSavedData() {
     workbookFile.value = null
     mods.value = {}
     currentSheet.value = ''
-    currentPeriod.value = 'all'
+    currentPeriods.value = []
     persistenceError.value = ''
     importReport.value = null
     rowDeleteReport.value = null
@@ -987,7 +1311,9 @@ async function persistState() {
       managedEmployees: cloneForStorage(managedEmployees.value),
       mods: cloneForStorage(mods.value),
       currentSheet: currentSheet.value,
-      currentPeriod: currentPeriod.value,
+      currentPeriods: cloneForStorage(currentPeriods.value),
+      visibleTeamSummaryColumnKeys: cloneForStorage(visibleTeamSummaryColumnKeys.value),
+      visibleColumnKeys: cloneForStorage(visibleColumnKeys.value),
     })
     persistenceError.value = ''
   } catch (error) {
@@ -1001,6 +1327,12 @@ async function hydrateFromSavedState(savedState) {
   workbookFile.value = savedState.workbookFile ?? null
   managedEmployees.value = savedState.managedEmployees ?? []
   mods.value = savedState.mods ?? {}
+  visibleTeamSummaryColumnKeys.value = Array.isArray(savedState.visibleTeamSummaryColumnKeys) && savedState.visibleTeamSummaryColumnKeys.length > 0
+    ? savedState.visibleTeamSummaryColumnKeys.filter((key) => defaultVisibleTeamSummaryColumnKeys.includes(key))
+    : [...defaultVisibleTeamSummaryColumnKeys]
+  visibleColumnKeys.value = Array.isArray(savedState.visibleColumnKeys) && savedState.visibleColumnKeys.length > 0
+    ? savedState.visibleColumnKeys.filter((key) => defaultVisibleColumnKeys.includes(key))
+    : [...defaultVisibleColumnKeys]
 
   if (savedState.rawRows && Object.keys(savedState.rawRows).length > 0) {
     rawRows.value = savedState.rawRows
@@ -1014,7 +1346,7 @@ async function hydrateFromSavedState(savedState) {
       allData.value = nextData
     }
     currentSheet.value = savedState.currentSheet ?? Object.keys(allData.value)[0] ?? ''
-    currentPeriod.value = savedState.currentPeriod ?? 'all'
+    currentPeriods.value = reviveSavedPeriods(savedState)
     return
   }
 
@@ -1022,7 +1354,7 @@ async function hydrateFromSavedState(savedState) {
     const buffer = await workbookFile.value.arrayBuffer()
     applyWorkbookData(buffer, fileMeta.value)
     currentSheet.value = savedState.currentSheet ?? employeeNames.value[0] ?? ''
-    currentPeriod.value = savedState.currentPeriod ?? 'all'
+    currentPeriods.value = reviveSavedPeriods(savedState)
     return
   }
 
@@ -1032,7 +1364,7 @@ async function hydrateFromSavedState(savedState) {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     })
     currentSheet.value = savedState.currentSheet ?? employeeNames.value[0] ?? ''
-    currentPeriod.value = savedState.currentPeriod ?? 'all'
+    currentPeriods.value = reviveSavedPeriods(savedState)
     await persistState()
     return
   }
@@ -1040,7 +1372,7 @@ async function hydrateFromSavedState(savedState) {
   allData.value = reviveSavedData(savedState.allData ?? {})
   rawRows.value = savedState.rawRows ?? {}
   currentSheet.value = savedState.currentSheet ?? Object.keys(allData.value)[0] ?? ''
-  currentPeriod.value = savedState.currentPeriod ?? 'all'
+  currentPeriods.value = reviveSavedPeriods(savedState)
 }
 
 function reviveSavedData(savedData) {
@@ -1058,6 +1390,18 @@ function reviveSavedData(savedData) {
 
 function cloneForStorage(value) {
   return structuredClone(toRaw(value))
+}
+
+function reviveSavedPeriods(savedState) {
+  if (Array.isArray(savedState.currentPeriods)) {
+    return savedState.currentPeriods
+  }
+
+  if (savedState.currentPeriod && savedState.currentPeriod !== 'all') {
+    return [savedState.currentPeriod]
+  }
+
+  return []
 }
 
 function getErrorMessage(error) {
@@ -1080,13 +1424,13 @@ function getErrorMessage(error) {
           </h1>
         </div>
         <div class="ml-auto flex flex-wrap items-center gap-3">
-          <a
+          <button
             class="inline-flex items-center rounded-full border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-sm transition hover:border-sky-300 hover:text-sky-700"
-            href="/sample.xlsx"
-            download
+            type="button"
+            @click="downloadSampleWorkbook"
           >
             Download sample.xlsx
-          </a>
+          </button>
           <button
             class="inline-flex items-center rounded-full border border-sky-200 bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-700"
             type="button"
@@ -1274,8 +1618,25 @@ function getErrorMessage(error) {
           <div class="flex flex-wrap items-center gap-3 border-b border-slate-200 px-5 py-4">
             <div>
               <div class="text-xs font-semibold uppercase tracking-[0.24em] text-sky-700">Team summary</div>
-              <div class="text-sm text-slate-500">Quickly switch employees and spot approvals that still need PMO action.</div>
+              <div class="text-base text-slate-500">Quickly switch employees and spot approvals that still need PMO action.</div>
             </div>
+            <button
+              class="rounded-full border px-4 py-2 text-sm font-medium transition"
+              :class="isViewingAllEmployees
+                ? 'border-sky-200 bg-sky-600 text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:border-sky-300 hover:text-sky-700'"
+              type="button"
+              @click="selectAllSheets"
+            >
+              {{ isViewingAllEmployees ? 'Viewing all' : 'Show all' }}
+            </button>
+            <button
+              class="rounded-full border border-emerald-200 bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+              type="button"
+              @click="exportTeamSummaryWorkbook"
+            >
+              Export summary
+            </button>
             <label class="ml-auto w-full max-w-sm sm:w-auto">
               <span class="sr-only">Search employee</span>
               <input
@@ -1316,23 +1677,61 @@ function getErrorMessage(error) {
               </p>
             </article>
           </div>
+          <div class="border-b border-slate-200 px-5 py-4">
+            <details class="group">
+              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 rounded-2xl bg-slate-50 px-4 py-3 text-base font-medium text-slate-700 transition hover:bg-slate-100">
+                <span>Team summary columns</span>
+                <span class="text-sm text-slate-500">{{ visibleTeamSummaryColumnCountLabel }}</span>
+              </summary>
+              <div class="mt-3 rounded-2xl border border-slate-200 bg-white p-4">
+                <div class="mb-3 flex items-center justify-between gap-3">
+                  <div class="text-sm text-slate-500">
+                    Choose which summary columns to show.
+                  </div>
+                  <button
+                    class="rounded-full border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:border-slate-400"
+                    type="button"
+                    @click="showAllTeamSummaryColumns"
+                  >
+                    Show all
+                  </button>
+                </div>
+                <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <label
+                    v-for="column in teamSummaryColumnDefs"
+                    :key="column.key"
+                    class="flex items-center gap-3 rounded-xl border border-slate-200 px-3 py-3 text-sm text-slate-700"
+                  >
+                    <input
+                      :checked="isTeamSummaryColumnVisible(column.key)"
+                      class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      type="checkbox"
+                      @change="toggleTeamSummaryColumnVisibility(column.key)"
+                    >
+                    <span>{{ column.label }}</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+          </div>
           <div class="overflow-x-auto">
-            <table class="min-w-full text-left text-sm">
+            <table class="min-w-full text-left text-base">
               <thead class="bg-slate-50 text-slate-600">
                 <tr>
-                  <th class="px-5 py-3 font-semibold">Employee</th>
-                  <th class="px-4 py-3 font-semibold">Records</th>
-                  <th class="px-4 py-3 font-semibold">Days</th>
-                  <th class="px-4 py-3 font-semibold">Regular</th>
-                  <th class="px-4 py-3 font-semibold text-amber-800">OT submitted</th>
-                  <th class="px-4 py-3 font-semibold text-emerald-800">OT approved</th>
-                  <th class="px-4 py-3 font-semibold">Pending</th>
+                  <th
+                    v-for="column in visibleTeamSummaryColumns"
+                    :key="column.key"
+                    class="px-4 py-3 font-semibold"
+                    :class="[column.tone, column.key === 'employee' ? 'px-5' : '']"
+                  >
+                    {{ column.label }}
+                  </th>
                   <th class="px-5 py-3 font-semibold text-right">Open</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="filteredEmployeeSummaries.length === 0">
-                  <td class="px-5 py-10 text-center text-slate-500" colspan="8">
+                  <td class="px-5 py-10 text-center text-slate-500" :colspan="visibleTeamSummaryColumns.length + 1">
                     No employees match that search.
                   </td>
                 </tr>
@@ -1342,26 +1741,25 @@ function getErrorMessage(error) {
                   class="border-t border-slate-200"
                   :class="employee.sheetName === currentSheet ? 'bg-sky-50/70' : 'bg-white'"
                 >
-                  <td class="px-5 py-4">
-                    <div class="font-semibold text-slate-900">{{ employee.displayName }}</div>
-                    <div class="text-xs uppercase tracking-[0.18em] text-slate-400">{{ employee.sheetName }}</div>
-                  </td>
-                  <td class="px-4 py-4 font-mono text-slate-700">{{ employee.rowCount }}</td>
-                  <td class="px-4 py-4 font-mono text-slate-700">{{ employee.daysWorked }}</td>
-                  <td class="px-4 py-4 font-mono text-slate-700">{{ employee.regularHours.toFixed(1) }}</td>
-                  <td class="px-4 py-4 font-mono text-amber-700">
-                    {{ (employee.submitted15 + employee.submitted20).toFixed(1) }}
-                  </td>
-                  <td class="px-4 py-4 font-mono text-emerald-700">
-                    {{ (employee.approved15 + employee.approved20).toFixed(1) }}
-                  </td>
-                  <td class="px-4 py-4">
+                  <td
+                    v-for="column in visibleTeamSummaryColumns"
+                    :key="column.key"
+                    :class="column.cellClass"
+                  >
+                    <template v-if="column.key === 'employee'">
+                      <div class="font-semibold text-slate-900">{{ employee.displayName }}</div>
+                      <div class="text-sm uppercase tracking-[0.18em] text-slate-400">{{ employee.sheetName }}</div>
+                    </template>
                     <span
+                      v-else-if="column.key === 'pending'"
                       class="inline-flex rounded-full px-3 py-1 text-xs font-semibold"
                       :class="employee.pending > 0 ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'"
                     >
                       {{ employee.pending > 0 ? `${employee.pending} pending` : 'Complete' }}
                     </span>
+                    <template v-else>
+                      {{ getTeamSummaryValue(employee, column.key) }}
+                    </template>
                   </td>
                   <td class="px-5 py-4 text-right">
                     <button
@@ -1385,70 +1783,83 @@ function getErrorMessage(error) {
           <div class="mb-3 flex flex-wrap items-center gap-3">
             <div>
               <div class="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">Selected employee</div>
-              <div class="text-lg font-semibold text-slate-950">{{ currentEmployeeSummary?.displayName ?? currentSheet }}</div>
+              <div class="text-lg font-semibold text-slate-950">
+                {{ isViewingAllEmployees ? 'All employees' : currentEmployeeSummary?.displayName ?? currentSheet }}
+              </div>
             </div>
-            <div class="text-sm text-slate-500">Filter the detailed view by pay period.</div>
+            <div class="text-base text-slate-500">
+              {{ isViewingAllEmployees ? 'Showing records across every employee.' : 'Filter the detailed view by pay period.' }}
+            </div>
           </div>
-          <div class="flex flex-wrap gap-2">
-            <button
-              class="rounded-full border px-4 py-2 text-sm font-medium transition"
-              :class="currentPeriod === 'all'
-                ? 'border-sky-200 bg-sky-50 text-sky-700'
-                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'"
-              type="button"
-              @click="selectPeriod('all')"
-            >
-              All periods
-            </button>
-            <button
-              v-for="[periodKey, periodStart] in availablePeriods"
-              :key="periodKey"
-              class="rounded-full border px-4 py-2 text-sm font-medium transition"
-              :class="currentPeriod === periodKey
-                ? 'border-sky-200 bg-sky-50 text-sky-700'
-                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'"
-              type="button"
-              @click="selectPeriod(periodKey)"
-            >
-              {{ getPeriodLabel(periodStart) }}
-            </button>
-          </div>
+          <details class="max-w-md">
+            <summary class="flex cursor-pointer list-none items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-base font-medium text-slate-700 shadow-sm transition hover:border-slate-300">
+              <span>{{ selectedPeriodLabel }}</span>
+              <span class="text-sm text-slate-500">{{ availablePeriods.length }} periods</span>
+            </summary>
+            <div class="mt-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div class="mb-3 flex items-center justify-between gap-3">
+                <div class="text-sm text-slate-500">Select one or more pay periods.</div>
+                <button
+                  class="rounded-full border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:border-slate-400"
+                  type="button"
+                  @click="clearPeriodSelection"
+                >
+                  All periods
+                </button>
+              </div>
+              <div class="max-h-72 space-y-2 overflow-auto pr-1">
+                <label
+                  v-for="[periodKey, periodStart] in availablePeriods"
+                  :key="periodKey"
+                  class="flex items-center gap-3 rounded-xl border border-slate-200 px-3 py-3 text-sm text-slate-700"
+                >
+                  <input
+                    :checked="isPeriodSelected(periodKey)"
+                    class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                    type="checkbox"
+                    @change="togglePeriodSelection(periodKey)"
+                  >
+                  <span>{{ getPeriodLabel(periodStart) }}</span>
+                </label>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-6">
           <article class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Days worked</div>
-            <div class="mt-3 text-3xl font-semibold text-slate-950">{{ summary.daysWorked }}</div>
-            <p class="mt-2 text-sm text-slate-500">{{ filteredRows.length }} entries</p>
+            <div class="text-sm font-semibold uppercase tracking-[0.22em] text-slate-500">Days worked</div>
+            <div class="mt-3 text-4xl font-semibold text-slate-950">{{ summary.daysWorked }}</div>
+            <p class="mt-2 text-base text-slate-500">{{ filteredRows.length }} entries</p>
           </article>
           <article class="rounded-[1.5rem] border border-slate-200 bg-white p-5 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Regular hours</div>
-            <div class="mt-3 text-3xl font-semibold text-slate-950">{{ summary.regularHours.toFixed(1) }}</div>
-            <p class="mt-2 text-sm text-slate-500">hrs</p>
+            <div class="text-sm font-semibold uppercase tracking-[0.22em] text-slate-500">Regular hours</div>
+            <div class="mt-3 text-4xl font-semibold text-slate-950">{{ summary.regularHours.toFixed(1) }}</div>
+            <p class="mt-2 text-base text-slate-500">hrs</p>
           </article>
           <article class="rounded-[1.5rem] border border-amber-200 bg-amber-50/70 p-5 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-[0.22em] text-amber-700">OT 1.5x submitted</div>
-            <div class="mt-3 text-3xl font-semibold text-amber-900">{{ summary.submitted15.toFixed(1) }}</div>
-            <p class="mt-2 text-sm text-amber-700">hrs</p>
+            <div class="text-sm font-semibold uppercase tracking-[0.22em] text-amber-700">OT 1.5x submitted</div>
+            <div class="mt-3 text-4xl font-semibold text-amber-900">{{ summary.submitted15.toFixed(1) }}</div>
+            <p class="mt-2 text-base text-amber-700">hrs</p>
           </article>
           <article class="rounded-[1.5rem] border border-emerald-200 bg-emerald-50/70 p-5 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-[0.22em] text-emerald-700">OT 1.5x approved</div>
-            <div class="mt-3 text-3xl font-semibold text-emerald-900">{{ summary.approved15.toFixed(1) }}</div>
-            <p class="mt-2 text-sm text-emerald-700">by PMO</p>
+            <div class="text-sm font-semibold uppercase tracking-[0.22em] text-emerald-700">OT 1.5x approved</div>
+            <div class="mt-3 text-4xl font-semibold text-emerald-900">{{ summary.approved15.toFixed(1) }}</div>
+            <p class="mt-2 text-base text-emerald-700">by PMO</p>
           </article>
           <article class="rounded-[1.5rem] border border-amber-200 bg-amber-50/70 p-5 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-[0.22em] text-amber-700">OT 2.0x submitted</div>
-            <div class="mt-3 text-3xl font-semibold text-amber-900">{{ summary.submitted20.toFixed(1) }}</div>
-            <p class="mt-2 text-sm text-amber-700">hrs</p>
+            <div class="text-sm font-semibold uppercase tracking-[0.22em] text-amber-700">OT 2.0x submitted</div>
+            <div class="mt-3 text-4xl font-semibold text-amber-900">{{ summary.submitted20.toFixed(1) }}</div>
+            <p class="mt-2 text-base text-amber-700">hrs</p>
           </article>
           <article class="rounded-[1.5rem] border p-5 shadow-sm" :class="summary.pending > 0 ? 'border-rose-200 bg-rose-50/70' : 'border-emerald-200 bg-emerald-50/70'">
-            <div class="text-xs font-semibold uppercase tracking-[0.22em]" :class="summary.pending > 0 ? 'text-rose-700' : 'text-emerald-700'">
+            <div class="text-sm font-semibold uppercase tracking-[0.22em]" :class="summary.pending > 0 ? 'text-rose-700' : 'text-emerald-700'">
               {{ summary.pending > 0 ? 'Pending PMO' : 'OT 2.0x approved' }}
             </div>
-            <div class="mt-3 text-3xl font-semibold" :class="summary.pending > 0 ? 'text-rose-900' : 'text-emerald-900'">
+            <div class="mt-3 text-4xl font-semibold" :class="summary.pending > 0 ? 'text-rose-900' : 'text-emerald-900'">
               {{ summary.pending > 0 ? summary.pending : summary.approved20.toFixed(1) }}
             </div>
-            <p class="mt-2 text-sm" :class="summary.pending > 0 ? 'text-rose-700' : 'text-emerald-700'">
+            <p class="mt-2 text-base" :class="summary.pending > 0 ? 'text-rose-700' : 'text-emerald-700'">
               {{ summary.pending > 0 ? 'rows need approval' : 'by PMO' }}
             </p>
           </article>
@@ -1456,20 +1867,20 @@ function getErrorMessage(error) {
 
         <section class="rounded-[1.5rem] border border-slate-200 bg-white shadow-sm">
           <div class="flex flex-wrap items-center gap-3 border-b border-slate-200 px-5 py-4">
-            <div class="text-sm font-medium text-slate-700">{{ recordLabel }}</div>
-            <div class="text-sm text-slate-500">{{ selectedRowCount }} selected</div>
+            <div class="text-base font-medium text-slate-700">{{ recordLabel }}</div>
+            <div class="text-base text-slate-500">{{ selectedRowCount }} selected</div>
             <button
               class="rounded-full border px-4 py-2 text-sm font-medium transition"
-              :class="selectedRowCount > 0
+              :class="selectedRowCount > 0 && !isViewingAllEmployees
                 ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
                 : 'cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400'"
-              :disabled="selectedRowCount === 0"
+              :disabled="selectedRowCount === 0 || isViewingAllEmployees"
               type="button"
               @click="deleteSelectedRows"
             >
               Delete selected
             </button>
-            <div class="ml-auto text-xs font-medium text-slate-500">
+            <div class="ml-auto text-sm font-medium text-slate-500">
               Amber = submitted OT · Green = approved OT
             </div>
           </div>
@@ -1482,8 +1893,45 @@ function getErrorMessage(error) {
           >
             {{ rowDeleteReport.summary }}
           </div>
+          <div class="border-b border-slate-200 px-5 py-4">
+            <details class="group">
+              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 rounded-2xl bg-slate-50 px-4 py-3 text-base font-medium text-slate-700 transition hover:bg-slate-100">
+                <span>Choose columns</span>
+                <span class="text-sm text-slate-500">{{ visibleColumnCountLabel }}</span>
+              </summary>
+              <div class="mt-3 rounded-2xl border border-slate-200 bg-white p-4">
+                <div class="mb-3 flex items-center justify-between gap-3">
+                  <div class="text-sm text-slate-500">
+                    Hide any columns you do not want to see. At least one data column stays visible.
+                  </div>
+                  <button
+                    class="rounded-full border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:border-slate-400"
+                    type="button"
+                    @click="showAllColumns"
+                  >
+                    Show all
+                  </button>
+                </div>
+                <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <label
+                    v-for="column in detailColumnDefs"
+                    :key="column.key"
+                    class="flex items-center gap-3 rounded-xl border border-slate-200 px-3 py-3 text-sm text-slate-700"
+                  >
+                    <input
+                      :checked="isColumnVisible(column.key)"
+                      class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      type="checkbox"
+                      @change="toggleColumnVisibility(column.key)"
+                    >
+                    <span>{{ column.label }}</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+          </div>
           <div class="max-h-[70vh] overflow-auto">
-            <table class="min-w-full border-separate border-spacing-0 text-left text-sm">
+            <table class="min-w-full w-max border-separate border-spacing-0 text-left text-base">
               <thead class="sticky top-0 z-10 bg-slate-100 text-slate-700">
                 <tr>
                   <th class="px-4 py-3 font-semibold">
@@ -1494,28 +1942,20 @@ function getErrorMessage(error) {
                       @change="toggleSelectAllVisibleRows"
                     >
                   </th>
-                  <th class="px-4 py-3 font-semibold">Date</th>
-                  <th class="px-4 py-3 font-semibold">Day</th>
-                  <th class="px-4 py-3 font-semibold">Type</th>
-                  <th class="px-4 py-3 font-semibold">In</th>
-                  <th class="px-4 py-3 font-semibold">Out</th>
-                  <th class="px-4 py-3 font-semibold">Shift hrs</th>
-                  <th class="px-4 py-3 font-semibold">Reg hrs</th>
-                  <th class="px-4 py-3 font-semibold text-amber-800">OT 1.5x sub</th>
-                  <th class="px-4 py-3 font-semibold text-amber-800">OT 2.0x sub</th>
-                  <th class="px-4 py-3 font-semibold text-emerald-800">OT 1.5x PMO</th>
-                  <th class="px-4 py-3 font-semibold text-emerald-800">OT 2.0x PMO</th>
-                  <th class="px-4 py-3 font-semibold">Shift type</th>
-                  <th class="px-4 py-3 font-semibold">Site</th>
-                  <th class="px-4 py-3 font-semibold">LAFHA</th>
-                  <th class="px-4 py-3 font-semibold">Job no.</th>
-                  <th class="px-4 py-3 font-semibold">Notes</th>
+                  <th
+                    v-for="column in visibleDetailColumns"
+                    :key="column.key"
+                    class="px-4 py-3 font-semibold"
+                    :class="column.tone"
+                  >
+                    {{ column.label }}
+                  </th>
                   <th class="px-4 py-3 font-semibold">Edit</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="filteredRows.length === 0">
-                  <td class="px-4 py-16 text-center text-slate-500" colspan="18">
+                  <td class="px-4 py-16 text-center text-slate-500" :colspan="visibleDetailColumns.length + 2">
                     No records found for this period.
                   </td>
                 </tr>
@@ -1535,35 +1975,22 @@ function getErrorMessage(error) {
                       @change="toggleRowSelection(getRowKey(row))"
                     >
                   </td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono text-slate-700">{{ formatShortDate(row.date) }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 text-slate-500">{{ formatWeekday(row.date) }}</td>
-                  <td class="whitespace-nowrap px-4 py-3">
-                    <span class="rounded-full px-3 py-1 text-xs font-semibold ring-1" :class="getTypeBadgeClass(row.type)">
-                      {{ row.type || '—' }}
+                  <td
+                    v-for="column in visibleDetailColumns"
+                    :key="column.key"
+                    :class="getColumnCellClass(row, column)"
+                    :title="column.title ? getColumnValue(row, column.key) : undefined"
+                  >
+                    <span
+                      v-if="column.key === 'type'"
+                      class="rounded-full px-3 py-1 text-xs font-semibold ring-1"
+                      :class="getTypeBadgeClass(row.type)"
+                    >
+                      {{ getColumnValue(row, column.key) }}
                     </span>
-                  </td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono text-slate-700">{{ row.in_ || '—' }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono text-slate-700">{{ row.out_ || '—' }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono text-slate-700">{{ row.shiftH || '—' }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono text-slate-700">{{ formatHours(row.regH) }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono" :class="row.ot15 > 0 ? 'font-semibold text-amber-700' : 'text-slate-400'">
-                    {{ formatHours(row.ot15) }}
-                  </td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono" :class="row.ot20 > 0 ? 'font-semibold text-amber-700' : 'text-slate-400'">
-                    {{ formatHours(row.ot20) }}
-                  </td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono" :class="getEffectiveApproval(row, 'a15') != null ? 'font-semibold text-emerald-700' : 'text-slate-400'">
-                    {{ getEffectiveApproval(row, 'a15') != null ? getEffectiveApproval(row, 'a15').toFixed(1) : '—' }}
-                  </td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono" :class="getEffectiveApproval(row, 'a20') != null ? 'font-semibold text-emerald-700' : 'text-slate-400'">
-                    {{ getEffectiveApproval(row, 'a20') != null ? getEffectiveApproval(row, 'a20').toFixed(1) : '—' }}
-                  </td>
-                  <td class="whitespace-nowrap px-4 py-3 text-slate-600">{{ row.shiftType || '—' }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 text-slate-700">{{ row.site || '—' }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 text-slate-600">{{ row.lafha || '—' }}</td>
-                  <td class="whitespace-nowrap px-4 py-3 font-mono text-slate-600">{{ row.jobNo || '—' }}</td>
-                  <td class="max-w-56 truncate px-4 py-3 text-slate-500" :title="getNotes(row)">
-                    {{ getNotes(row) || '—' }}
+                    <span v-else class="block truncate">
+                      {{ getColumnValue(row, column.key) }}
+                    </span>
                   </td>
                   <td class="px-4 py-3">
                     <button

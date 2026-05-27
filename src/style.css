@@ -21,6 +21,8 @@ body {
   min-width: 320px;
   background: #f8fafc;
   font-family: Tahoma, "Segoe UI", sans-serif;
+  font-size: 17px;
+  line-height: 1.6;
 }
 
 button,
@@ -32,4 +34,9 @@ textarea {
 
 #app {
   min-height: 100vh;
+  font-family: Tahoma, "Segoe UI", sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
